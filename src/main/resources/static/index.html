@@ -327,6 +327,56 @@
   }
   .report blockquote p:last-child { margin: 0; }
   .table-wrap { overflow-x: auto; margin: 0 0 16px; }
+
+  /* Evolution: one small bar chart per figure, drawn from the report's Evolution table */
+  .evo {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+    margin: 0 0 14px;
+    font-family: var(--mono);
+  }
+  .evo-card {
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--panel-2);
+    padding: 12px 14px 10px;
+    min-width: 0;
+  }
+  .evo-card .k {
+    font-size: 10px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .evo-card .v { font-size: 15px; font-weight: 500; color: var(--text); margin: 4px 0 2px; }
+  .evo-card .d { font-size: 11px; color: var(--muted); }
+  .evo-card .d .up { color: var(--green); }
+  .evo-card .d .down { color: var(--red); }
+  .evo-card svg { display: block; width: 100%; height: auto; margin-top: 8px; overflow: visible; }
+  .evo-card .bar { fill: var(--green); opacity: 0.5; }
+  .evo-card .bar.neg { fill: var(--red); }
+  .evo-card .bar.last { opacity: 1; }
+  .evo-card .hit:hover + .bar, .evo-card .hit:focus + .bar { opacity: 1; }
+  .evo-card .hit { fill: transparent; cursor: default; }
+  .evo-card .hit:focus { outline: none; }
+  .evo-card .axis { stroke: var(--line-strong); stroke-width: 1; }
+  .evo-card .yr { fill: var(--muted); font-size: 9px; font-family: var(--mono); }
+  .evo-tip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 50;
+    padding: 6px 9px;
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    background: var(--bg);
+    color: var(--text);
+    font: 12px/1.4 var(--mono);
+    white-space: nowrap;
+    display: none;
+  }
+  .fact .v .up { color: var(--green); }
+  .fact .v .down { color: var(--red); }
   .report table {
     width: 100%;
     border-collapse: collapse;
@@ -617,6 +667,7 @@
       'fetching country / sector / founding year',
       'pulling live quote from yahoo finance',
       'loading reported revenue & profit',
+      'tracing 5-year evolution',
       'running financial analysis model',
       'formatting report',
     ];
@@ -727,6 +778,108 @@
       return html;
     }
 
+    // --- Evolution charts ---
+
+    const SCALE = { K: 1e3, M: 1e6, B: 1e9, T: 1e12 };
+
+    // "56.2B EUR (+7.4%)" -> { value: 56.2e9, currency: 'EUR', growth: 7.4, text: '56.2B EUR' }
+    function parseCell(cell) {
+      const text = cell.replace(/\u2212/g, '-').trim();
+      const m = text.match(/^([+-]?)\s*([\d][\d,]*(?:\.\d+)?)\s*([KMBT](?![a-z]))?/i);
+      if (!m) return null;
+      const growth = text.match(/\(\s*([+-]?\d+(?:\.\d+)?)\s*%\s*\)/);
+      const currency = text.match(/\b([A-Z]{3})\b/);
+      return {
+        value: (m[1] === '-' ? -1 : 1) * parseFloat(m[2].replace(/,/g, '')) * (SCALE[(m[3] || '').toUpperCase()] || 1),
+        currency: currency ? currency[1] : null,
+        growth: growth ? parseFloat(growth[1]) : null,
+        text: text.replace(/\s*\([^)]*%\s*\)\s*$/, ''),
+      };
+    }
+
+    function signed(pct) {
+      const arrow = pct >= 0 ? '▲' : '▼';
+      return `<span class="${pct >= 0 ? 'up' : 'down'}">${arrow} ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+    }
+
+    function barsSvg(points) {
+      const W = 240, H = 84, LABEL = 14, GAP = 6;
+      const plotH = H - LABEL;
+      const max = Math.max(...points.map(p => Math.max(p.value, 0)), 0);
+      const min = Math.min(...points.map(p => Math.min(p.value, 0)), 0);
+      const range = (max - min) || 1;
+      const zero = (max / range) * plotH;
+      const bw = (W - GAP * (points.length - 1)) / points.length;
+      let out = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-hidden="true">`;
+      points.forEach((p, i) => {
+        const x = i * (bw + GAP);
+        const h = Math.max(Math.abs(p.value) / range * plotH, 1);
+        const neg = p.value < 0;
+        const r = Math.min(4, bw / 2, h);
+        // Rounded at the data end only, square on the zero line.
+        const d = neg
+          ? `M${x},${zero} h${bw} v${h - r} q0,${r} ${-r},${r} h${-(bw - 2 * r)} q${-r},0 ${-r},${-r} z`
+          : `M${x},${zero} v${-(h - r)} q0,${-r} ${r},${-r} h${bw - 2 * r} q${r},0 ${r},${r} v${h - r} z`;
+        const tip = `${p.year} · ${p.text}${p.growth != null ? ` (${p.growth >= 0 ? '+' : ''}${p.growth}%)` : ''}`;
+        out += `<rect class="hit" x="${x - GAP / 2}" y="0" width="${bw + GAP}" height="${plotH}" tabindex="0" data-tip="${escapeHtml(tip)}"></rect>`;
+        out += `<path class="bar${neg ? ' neg' : ''}${i === points.length - 1 ? ' last' : ''}" d="${d}"></path>`;
+        out += `<text class="yr" x="${x + bw / 2}" y="${H - 2}" text-anchor="middle">${p.year}</text>`;
+      });
+      out += `<line class="axis" x1="0" x2="${W}" y1="${zero}" y2="${zero}"></line></svg>`;
+      return out;
+    }
+
+    // Turns the first table under "## Evolution" into one chart card per column. The table stays as the exact view.
+    function renderEvolution(container) {
+      const heading = [...container.querySelectorAll('h2')].find(h => /^evolution\b/i.test(h.textContent.trim()));
+      let wrap = heading && heading.nextElementSibling;
+      while (wrap && !wrap.classList.contains('table-wrap') && wrap.tagName !== 'H2') wrap = wrap.nextElementSibling;
+      if (!wrap || !wrap.classList.contains('table-wrap')) return;
+
+      const head = [...wrap.querySelectorAll('thead th')].map(th => th.textContent.trim());
+      const rows = [...wrap.querySelectorAll('tbody tr')].map(tr => [...tr.children].map(td => td.textContent.trim()));
+      const cards = [];
+      for (let col = 1; col < head.length; col++) {
+        const points = rows
+          .map(r => ({ year: r[0], ...(parseCell(r[col] || '') || {}) }))
+          .filter(p => p.value != null && /^\d{4}$/.test(p.year));
+        if (points.length < 2) continue;
+        const first = points[0], last = points[points.length - 1];
+        // A change measured from a loss or across currencies would mislead, so only compare two positive values.
+        const overall = first.currency === last.currency && first.value > 0 && last.value > 0
+          ? (last.value - first.value) / first.value * 100 : null;
+        cards.push(`
+          <div class="evo-card">
+            <div class="k">${escapeHtml(head[col])}</div>
+            <div class="v">${escapeHtml(last.text)}</div>
+            <div class="d">${overall != null ? `${signed(overall)} since ${escapeHtml(first.year)}` : `${escapeHtml(first.year)}–${escapeHtml(last.year)}`}</div>
+            ${barsSvg(points)}
+          </div>`);
+      }
+      if (!cards.length) return;
+      wrap.insertAdjacentHTML('beforebegin', `<div class="evo">${cards.join('')}</div>`);
+    }
+
+    const evoTip = document.createElement('div');
+    evoTip.className = 'evo-tip';
+    document.body.appendChild(evoTip);
+    function showTip(target) {
+      const box = target.getBoundingClientRect();
+      evoTip.textContent = target.dataset.tip;
+      evoTip.style.display = 'block';
+      const left = Math.min(Math.max(8, box.left + box.width / 2 - evoTip.offsetWidth / 2), innerWidth - evoTip.offsetWidth - 8);
+      evoTip.style.left = left + 'px';
+      evoTip.style.top = Math.max(8, box.top - evoTip.offsetHeight - 6) + 'px';
+    }
+    const hideTip = () => { evoTip.style.display = 'none'; };
+    for (const type of ['mouseover', 'focusin']) {
+      document.addEventListener(type, e => {
+        if (e.target.dataset && e.target.dataset.tip) showTip(e.target); else if (type === 'mouseover') hideTip();
+      });
+    }
+    document.addEventListener('focusout', hideTip);
+    addEventListener('scroll', hideTip, { passive: true });
+
     function formatWhen(iso) {
       const d = new Date(iso);
       const sameDay = d.toDateString() === new Date().toDateString();
@@ -830,11 +983,17 @@
       }, 2000);
     }
 
+    // Colors signed percentages such as "+12.4%" or "-2.95% today" in a fact value.
+    function colorChanges(html) {
+      return html.replace(/(^|[\s(])([+\-−]\d+(?:\.\d+)?%)/g,
+        (all, pre, pct) => `${pre}<span class="${pct[0] === '+' ? 'up' : 'down'}">${pct}</span>`);
+    }
+
     function showDossier(company, markdown, meta) {
       const { facts, rest } = extractFacts(markdown);
       const factsHtml = facts.length
         ? `<div class="facts">${facts.map(([k, v]) =>
-            `<div class="fact"><div class="k">${escapeHtml(k)}</div><div class="v">${inline(escapeHtml(v))}</div></div>`).join('')}</div>`
+            `<div class="fact"><div class="k">${escapeHtml(k)}</div><div class="v">${colorChanges(inline(escapeHtml(v)))}</div></div>`).join('')}</div>`
         : '';
 
       result.innerHTML = `
@@ -847,6 +1006,7 @@
         </div>
         ${factsHtml}
         <div class="report">${renderMarkdown(rest)}</div>`;
+      renderEvolution(result.querySelector('.report'));
 
       const copyBtn = document.getElementById('copy-btn');
       copyBtn.addEventListener('click', async () => {
