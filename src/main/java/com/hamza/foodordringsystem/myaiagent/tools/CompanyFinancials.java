@@ -56,6 +56,8 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
     private static final List<String> FIGURE_ORDER =
             List.of("Revenue", "Operating income", "Net profit", "Market capitalization", "Employees");
     private static final String PREFERRED_RANK = "http://wikiba.se/ontology#PreferredRank";
+    // How many fiscal years of history to keep per figure.
+    static final int HISTORY_YEARS = 5;
 
     private final RestClient wikidata;
     private final RestClient yahoo;
@@ -75,11 +77,21 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
     public record Request(String companyName) {
     }
 
-    public record Response(String companyName, boolean found, StockQuote stock, List<Figure> reportedFigures) {
+    public record Response(String companyName, boolean found, StockQuote stock, List<Figure> reportedFigures,
+                           List<Series> evolution) {
     }
 
     public record StockQuote(String ticker, String companyName, String exchange, String currency, Double price,
-                             Double dayChangePercent, Double fiftyTwoWeekLow, Double fiftyTwoWeekHigh, String asOf) {
+                             Double dayChangePercent, Double oneYearChangePercent,
+                             Double fiftyTwoWeekLow, Double fiftyTwoWeekHigh, String asOf) {
+    }
+
+    // Year-by-year values of one figure, oldest first. Only series with at least two years are returned.
+    public record Series(String name, List<YearValue> points) {
+    }
+
+    // changePercent is the growth over the previous point, null when there is none or the currencies differ.
+    public record YearValue(int year, double value, String currency, Double changePercent) {
     }
 
     // currency is null for counts such as Employees; year is the fiscal year the figure refers to.
@@ -90,8 +102,9 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
     public Response apply(Request request) {
         String name = request.companyName() == null ? "" : request.companyName().trim();
         StockQuote stock = fetchQuote(name);
-        List<Figure> figures = fetchFigures(name);
-        return new Response(name, stock != null || !figures.isEmpty(), stock, figures);
+        List<Map<String, Value>> rows = fetchFigureRows(name);
+        List<Figure> figures = latestPerFigure(rows);
+        return new Response(name, stock != null || !figures.isEmpty(), stock, figures, evolution(rows));
     }
 
     // --- Yahoo Finance ---
@@ -111,7 +124,15 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
         }
 
         @JsonIgnoreProperties(ignoreUnknown = true)
-        record Result(Meta meta) {
+        record Result(Meta meta, Indicators indicators) {
+        }
+
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Indicators(List<Quote> quote) {
+        }
+
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Quote(List<Double> close) {
         }
 
         @JsonIgnoreProperties(ignoreUnknown = true)
@@ -149,8 +170,8 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
             }
 
             Double change = meta.regularMarketChangePercent();
-            if (change == null && meta.chartPreviousClose() != null && meta.chartPreviousClose() != 0) {
-                change = (meta.regularMarketPrice() - meta.chartPreviousClose()) / meta.chartPreviousClose() * 100;
+            if (change == null) {
+                change = percentChange(meta.chartPreviousClose(), meta.regularMarketPrice());
             }
             return new StockQuote(
                     match.symbol(),
@@ -158,7 +179,8 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
                     match.exchDisp(),
                     meta.currency(),
                     meta.regularMarketPrice(),
-                    change == null ? null : Math.round(change * 100) / 100.0,
+                    round2(change),
+                    round2(percentChange(fetchYearAgoClose(match.symbol()), meta.regularMarketPrice())),
                     meta.fiftyTwoWeekLow(),
                     meta.fiftyTwoWeekHigh(),
                     meta.regularMarketTime() == null ? null : Instant.ofEpochSecond(meta.regularMarketTime()).toString());
@@ -166,6 +188,37 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
             log.warn("Yahoo Finance lookup failed for '{}': {}", name, e.getMessage());
             return null;
         }
+    }
+
+    // The first close of a one-year range is the price about a year ago. Missing history only drops the 1y change.
+    Double fetchYearAgoClose(String symbol) {
+        try {
+            YahooChart chart = yahoo.get()
+                    .uri(uri -> uri.path("/v8/finance/chart/{symbol}")
+                            .queryParam("range", "1y").queryParam("interval", "1mo").build(symbol))
+                    .retrieve()
+                    .body(YahooChart.class);
+            if (chart == null || chart.chart() == null || chart.chart().result() == null || chart.chart().result().isEmpty()) {
+                return null;
+            }
+            YahooChart.Indicators indicators = chart.chart().result().get(0).indicators();
+            if (indicators == null || indicators.quote() == null || indicators.quote().isEmpty()
+                    || indicators.quote().get(0).close() == null) {
+                return null;
+            }
+            return indicators.quote().get(0).close().stream().filter(c -> c != null).findFirst().orElse(null);
+        } catch (Exception e) {
+            log.warn("Yahoo Finance history lookup failed for '{}': {}", symbol, e.getMessage());
+            return null;
+        }
+    }
+
+    static Double percentChange(Double from, Double to) {
+        return from == null || to == null || from == 0 ? null : (to - from) / Math.abs(from) * 100;
+    }
+
+    private static Double round2(Double value) {
+        return value == null ? null : Math.round(value * 100) / 100.0;
     }
 
     // --- Wikidata ---
@@ -182,7 +235,7 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
     record Value(String value) {
     }
 
-    List<Figure> fetchFigures(String name) {
+    List<Map<String, Value>> fetchFigureRows(String name) {
         try {
             List<Map<String, Value>> match = sparql(SEARCH_QUERY.formatted(name.replace("\\", "").replace("\"", "")));
             if (match.isEmpty()) {
@@ -190,26 +243,27 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
             }
             String itemUri = text(match.get(0), "item");
             String qid = itemUri.substring(itemUri.lastIndexOf('/') + 1);
-            return latestPerFigure(sparql(FIGURES_QUERY.formatted(qid)));
+            return sparql(FIGURES_QUERY.formatted(qid));
         } catch (Exception e) {
             log.warn("Wikidata financials lookup failed for '{}': {}", name, e.getMessage());
             return List.of();
         }
     }
 
+    // Newest date first; within the same date a preferred-rank statement wins.
+    private static final Comparator<Map<String, Value>> NEWEST_FIRST = Comparator
+            .comparing((Map<String, Value> row) -> {
+                String date = text(row, "date");
+                return date == null ? "" : date;
+            })
+            .thenComparing(row -> PREFERRED_RANK.equals(text(row, "rank")))
+            .reversed();
+
     // Wikidata keeps one statement per year; keep the most recent one (preferred rank wins a tie).
     static List<Figure> latestPerFigure(List<Map<String, Value>> rows) {
-        Comparator<Map<String, Value>> newestFirst = Comparator
-                .comparing((Map<String, Value> row) -> {
-                    String date = text(row, "date");
-                    return date == null ? "" : date;
-                })
-                .thenComparing(row -> PREFERRED_RANK.equals(text(row, "rank")))
-                .reversed();
-
         Map<String, Map<String, Value>> latest = new LinkedHashMap<>();
         rows.stream()
-                .sorted(newestFirst)
+                .sorted(NEWEST_FIRST)
                 .forEach(row -> latest.putIfAbsent(text(row, "prop"), row));
 
         List<Figure> figures = new ArrayList<>();
@@ -223,9 +277,45 @@ public class CompanyFinancials implements Function<CompanyFinancials.Request, Co
                     figure,
                     Double.parseDouble(text(row, "amount")),
                     text(row, "currency"),
-                    date == null ? null : Integer.valueOf(date.substring(0, date.indexOf('-', 1)))));
+                    year(date)));
         }
         return figures;
+    }
+
+    // One value per fiscal year for each figure (the last HISTORY_YEARS years), with year-over-year growth.
+    static List<Series> evolution(List<Map<String, Value>> rows) {
+        Map<String, Map<Integer, Map<String, Value>>> byFigure = new LinkedHashMap<>();
+        rows.stream()
+                .sorted(NEWEST_FIRST)
+                .filter(row -> year(text(row, "date")) != null)
+                .forEach(row -> byFigure.computeIfAbsent(text(row, "prop"), k -> new java.util.TreeMap<>())
+                        .putIfAbsent(year(text(row, "date")), row));
+
+        List<Series> series = new ArrayList<>();
+        for (String figure : FIGURE_ORDER) {
+            Map<Integer, Map<String, Value>> years = byFigure.get(figure);
+            if (years == null || years.size() < 2) {
+                continue;
+            }
+            List<YearValue> points = new ArrayList<>();
+            YearValue previous = null;
+            for (Map.Entry<Integer, Map<String, Value>> entry : years.entrySet()) {
+                double value = Double.parseDouble(text(entry.getValue(), "amount"));
+                String currency = text(entry.getValue(), "currency");
+                Double change = previous != null && java.util.Objects.equals(previous.currency(), currency)
+                        ? round2(percentChange(previous.value(), value)) : null;
+                previous = new YearValue(entry.getKey(), value, currency, change);
+                points.add(previous);
+            }
+            List<YearValue> recent = points.subList(Math.max(0, points.size() - HISTORY_YEARS), points.size());
+            series.add(new Series(figure, List.copyOf(recent)));
+        }
+        return series;
+    }
+
+    // "2024-01-01T00:00:00Z" -> 2024
+    private static Integer year(String date) {
+        return date == null ? null : Integer.valueOf(date.substring(0, date.indexOf('-', 1)));
     }
 
     private List<Map<String, Value>> sparql(String query) {
